@@ -1,5 +1,11 @@
 import './style.css';
-import { solve, type SolverResult } from './solver';
+import {
+  solveFull,
+  solveWithChange,
+  type SolverResult,
+  type SolveOutcome,
+  type RecomputePath,
+} from './solver';
 import {
   MAX_DIM,
   MIN_DIM,
@@ -38,8 +44,10 @@ root.innerHTML = `
   <main class="layout">
     <section class="board-card">
       <div class="board-hint">
-        按住布片拖动可框选矩形（再拖一次即重选）；点击缝份线可在右侧登记压线朝向与层数。
-        角标为该布角最终层数，<b>绿</b>＝达标，<b>红</b>＝超上限。
+        按住布片拖动可框选矩形（再拖一次即重选，最多 16×16 格）；点击缝份线可在右侧登记压线朝向与层数。
+        角标为该布角最终层数，<b>绿</b>＝达标，<b>红</b>＝超上限。<br />
+        逐条补记压线时尽量沿用已算出的压脚上限：框选且当前有解时，顺向（与箭头同向）补记直接沿用、不做全图判定；
+        反向补记最多判定一次；原上限不可行或更正、撤销登记时才按实况完整重算。
       </div>
       <div id="board-wrap" class="board-wrap"></div>
       <div id="seam-panel" class="seam-panel" hidden>
@@ -73,8 +81,14 @@ root.innerHTML = `
 `;
 
 let state: AppState = createInitialState(2, 2);
-let result: SolverResult = solve(toSolverInput(state));
+let result: SolverResult = solveFull(toSolverInput(state)).result;
 let selectedSeamId: number | null = null;
+// 上一次可行解的变量取值与框内最小上限，供逐条补记压线时增量沿用
+let lastAssignment: boolean[] | null = null;
+let lastMinInnerLimit: number | null = null;
+// 本次更新实际执行的全图可行性判定次数与所走路径
+let lastChecks = 0;
+let lastPath: RecomputePath = 'full-solve';
 
 const rowsInput = document.querySelector<HTMLInputElement>('#rows-input')!;
 const colsInput = document.querySelector<HTMLInputElement>('#cols-input')!;
@@ -84,9 +98,53 @@ const resultPanel = document.querySelector<HTMLDivElement>('#result-panel')!;
 const basePanel = document.querySelector<HTMLDivElement>('#base-panel')!;
 const seamPanel = document.querySelector<HTMLDivElement>('#seam-panel')!;
 
-function recompute(): void {
-  result = solve(toSolverInput(state));
+function applyOutcome(outcome: SolveOutcome): void {
+  result = outcome.result;
+  lastChecks = outcome.checks;
+  lastPath = outcome.path;
+  if (result.feasible && outcome.assignment) {
+    lastAssignment = outcome.assignment;
+    lastMinInnerLimit = result.minInnerLimit;
+  } else {
+    // 无解：撤下熨向与角标，旧解缓存作废；框选与登记仍保留在 state 中
+    lastAssignment = null;
+    lastMinInnerLimit = null;
+  }
 }
+
+/** 按实况完整重算（行列、上限、原层数、缝份层数变化，以及更正/撤销登记时使用）。 */
+function recompute(): void {
+  applyOutcome(runFullRecompute());
+}
+
+function runFullRecompute(): SolveOutcome {
+  return solveFull(toSolverInput(state));
+}
+
+/** 逐条补记压线的增量重算：尽量沿用已算出的压脚上限，减少全图可行性判定。 */
+function recomputeSeamFixed(
+  seamId: number,
+  prevFixed: 'a' | 'b' | null,
+  nextFixed: 'a' | 'b' | null,
+): void {
+  const prev =
+    lastAssignment !== null
+      ? { assignment: lastAssignment, minInnerLimit: lastMinInnerLimit }
+      : null;
+  const outcome = solveWithChange(
+    toSolverInput(state),
+    { kind: 'seam-fixed', seamId, prevFixed, nextFixed },
+    prev,
+  );
+  applyOutcome(outcome);
+}
+
+const PATH_LABEL: Record<RecomputePath, string> = {
+  'full-solve': '完整重算（按实况求最小上限与合法熨向）',
+  'fast-same-dir': '顺向补记，零判定沿用原排法',
+  'one-check-feasible': '反向补记，原上限一次判定可行',
+  'one-check-infeasible': '反向补记原上限不可行，回退完整重算',
+};
 
 const boardCallbacks = {
   onFrameDrag: (r0: number, c0: number, r1: number, c1: number) => {
@@ -112,12 +170,19 @@ function fullRender(): void {
 }
 
 function renderResult(): void {
+  const checkLine = `<div class="kv check-line" id="check-count-line">
+      <span>本次全图可行性判定</span>
+      <b>${lastChecks} 次</b>
+    </div>
+    <div class="kv check-path"><span></span><span class="muted">${PATH_LABEL[lastPath]}</span></div>`;
+
   if (!result.feasible) {
     resultPanel.innerHTML = `
       <div class="result-bad">
         <b>无解</b>
         <p>${result.reason ?? '当前参数下不存在可行熨向。'}</p>
         <p class="muted">旧排法已撤下；布片数据、压线登记与框选均保留，调整后自动重算。</p>
+        ${checkLine}
       </div>`;
     return;
   }
@@ -146,6 +211,7 @@ function renderResult(): void {
     <div class="result-ok">
       <b>可行</b>
       ${frameBlock}
+      ${checkLine}
     </div>
     <div class="table-scroll">
       <table class="seam-table">
@@ -267,8 +333,12 @@ document.querySelectorAll<HTMLInputElement>('input[name="seam-fixed"]').forEach(
   radio.addEventListener('change', () => {
     if (selectedSeamId === null) return;
     const value = radio.value;
-    state.seamFixed[selectedSeamId] = value === 'a' || value === 'b' ? value : null;
-    recompute();
+    const seamId = selectedSeamId;
+    const prevFixed = state.seamFixed[seamId] ?? null;
+    const nextFixed = value === 'a' || value === 'b' ? value : null;
+    state.seamFixed[seamId] = nextFixed;
+    // 逐条补记走增量通道（顺向零判定、反向最多一次）；更正/撤销自动回退完整重算
+    recomputeSeamFixed(seamId, prevFixed, nextFixed);
     // 登记变化后保留框选，按实况更新结果
     renderBoard(boardWrap, state, result, boardCallbacks);
     renderResult();

@@ -44,6 +44,20 @@ export interface SeamResult {
   fixed: boolean;
 }
 
+/** 增量更新走的路径，决定本次实际做了几次全图可行性判定。 */
+export type RecomputePath =
+  | 'full-solve' // 完整重算（含二分），无快速通道
+  | 'fast-same-dir' // 顺向补记：零判定，直接沿用
+  | 'one-check-feasible' // 反向补记：一次判定，原上限仍可行
+  | 'one-check-infeasible'; // 反向补记：一次判定后原上限不可行，回退完整重算
+
+export interface SolveOutcome {
+  result: SolverResult;
+  assignment: boolean[] | null; // 可行时的变量取值（与 input.seams 同序），供下次增量沿用
+  checks: number; // 本次更新实际执行的全图可行性判定次数
+  path: RecomputePath;
+}
+
 export interface SolverResult {
   feasible: boolean;
   minInnerLimit: number | null; // 框内最小层数上限；无框或空框时为 null
@@ -251,6 +265,7 @@ interface BuiltConstraint {
 /**
  * 对给定的框内上限 innerLimit 建立 2-SAT 并求解。
  * 框外布角一律使用 normalLimit。
+ * 注意：每次调用即代表一次"全图可行性判定"。
  */
 function solveWithLimit(
   input: SolverInput,
@@ -318,15 +333,13 @@ function addCornerClauses(
   throw new Error('单个布角关联缝份超过两条，模型异常');
 }
 
-// ---------- 对外入口 ----------
+// ---------- 完整重算（含二分最小上限） ----------
 
-/** 仅供测试：在指定框内上限下判定可行性（框外仍用普通上限）。 */
-export function solveAtInnerLimit(input: SolverInput, innerLimit: number): boolean {
-  const corners = buildCorners(input);
-  return solveWithLimit(input, corners, innerLimit) !== null;
-}
-
-export function solve(input: SolverInput): SolverResult {
+/**
+ * 按实况完整求解：先在理论最大上限处判整体可行性，可行后二分框内最小上限。
+ * checks 记录内部全部全图可行性判定次数。
+ */
+function runFullSolve(input: SolverInput): SolveOutcome {
   const corners = buildCorners(input);
   const hasFrame =
     input.frame !== null &&
@@ -340,23 +353,36 @@ export function solve(input: SolverInput): SolverResult {
     upper = Math.max(upper, sum);
   }
 
+  let checks = 0;
+
   // 先在最大上限处判整体可行性（同时验证框外普通上限是否守得住）
+  checks++;
   const witness = solveWithLimit(input, corners, upper);
   if (witness === null) {
     return {
-      feasible: false,
-      minInnerLimit: null,
-      normalLimit: input.normalLimit,
-      maxFrameCorner: null,
-      maxOutsideCorner: null,
-      seams: [],
-      corners: [],
-      reason: buildInfeasibleReason(input, corners),
+      result: {
+        feasible: false,
+        minInnerLimit: null,
+        normalLimit: input.normalLimit,
+        maxFrameCorner: null,
+        maxOutsideCorner: null,
+        seams: [],
+        corners: [],
+        reason: buildInfeasibleReason(input, corners),
+      },
+      assignment: null,
+      checks,
+      path: 'full-solve',
     };
   }
 
   if (!hasFrame) {
-    return finalize(input, corners, witness, null);
+    return {
+      result: finalize(input, corners, witness, null),
+      assignment: witness,
+      checks,
+      path: 'full-solve',
+    };
   }
 
   // 框内下限：框内布角原层数最大值（不含任何缝份时仍须满足）
@@ -371,6 +397,7 @@ export function solve(input: SolverInput): SolverResult {
   let bestAssignment = witness;
   while (lo < hi) {
     const mid = Math.floor((lo + hi) / 2);
+    checks++;
     const r = solveWithLimit(input, corners, mid);
     if (r === null) {
       lo = mid + 1;
@@ -379,7 +406,12 @@ export function solve(input: SolverInput): SolverResult {
       bestAssignment = r;
     }
   }
-  return finalize(input, corners, bestAssignment, lo);
+  return {
+    result: finalize(input, corners, bestAssignment, lo),
+    assignment: bestAssignment,
+    checks,
+    path: 'full-solve',
+  };
 }
 
 function buildInfeasibleReason(
@@ -448,4 +480,106 @@ function finalize(
     corners: cornerResults,
     reason: null,
   };
+}
+
+// ---------- 增量重算：师傅逐条补记压线时尽量沿用已算出的压脚上限 ----------
+
+export interface SeamFixedChange {
+  kind: 'seam-fixed';
+  seamId: number;
+  prevFixed: 'a' | 'b' | null; // 变化前该缝的登记
+  nextFixed: 'a' | 'b' | null; // 变化后该缝的登记
+}
+
+export type RecomputeChange = SeamFixedChange;
+
+/**
+ * 按变化类型增量求解。
+ *
+ * 仅在「已框选、当前有解、且本次是给一条未登记缝补记压线」时启用快速通道：
+ * - 补记方向与当前箭头一致：该排法本就满足新单位子句，直接沿用最小框内上限、
+ *   熨向与角标，零次全图可行性判定；
+ * - 补记方向相反：最多做一次全图可行性判定（沿用原框内/框外上限），
+ *   可行则给出符合新登记的排法，不可行则回退完整重算按实况求最小上限；
+ * - 更正登记、撤销登记，或其他实况变化：完整重算。
+ *
+ * @param input       变化后的完整实况
+ * @param change      本次变化描述
+ * @param prev        上一次可行解的取值（null 表示此前无可行解）
+ */
+export function solveWithChange(
+  input: SolverInput,
+  change: RecomputeChange,
+  prev: { assignment: boolean[]; minInnerLimit: number | null } | null,
+): SolveOutcome {
+  const isNewRegistration =
+    change.kind === 'seam-fixed' &&
+    change.prevFixed === null &&
+    change.nextFixed !== null;
+
+  const hasFrame =
+    input.frame !== null &&
+    input.frame.r0 <= input.frame.r1 &&
+    input.frame.c0 <= input.frame.c1;
+
+  if (!isNewRegistration || !hasFrame || !prev || prev.assignment.length !== input.seams.length) {
+    return runFullSolve(input);
+  }
+
+  const seamIndex = input.seams.findIndex((s) => s.id === change.seamId);
+  if (seamIndex < 0) return runFullSolve(input);
+  const wanted = change.nextFixed === 'a'; // 新登记要求的变量取值
+  const current = prev.assignment[seamIndex];
+
+  // 顺向补记：当前箭头本就指向登记方向，原排法自动满足新增的单位子句。
+  // 约束集合只增不减，原排法可行 => 沿用最小上限、熨向与角标，无需任何判定。
+  if (current === wanted) {
+    const corners = buildCorners(input);
+    return {
+      result: finalize(input, corners, prev.assignment, prev.minInnerLimit),
+      assignment: prev.assignment.slice(),
+      checks: 0,
+      path: 'fast-same-dir',
+    };
+  }
+
+  // 反向补记：沿用原上限，最多做一次全图可行性判定。
+  const corners = buildCorners(input);
+  const innerLimit = prev.minInnerLimit ?? input.normalLimit;
+  const witness = solveWithLimit(input, corners, innerLimit);
+  if (witness !== null) {
+    // 单位子句保证该缝一定取新登记方向；原上限仍可行，沿用上限与角标口径。
+    return {
+      result: finalize(input, corners, witness, prev.minInnerLimit),
+      assignment: witness,
+      checks: 1,
+      path: 'one-check-feasible',
+    };
+  }
+
+  // 原上限已不可行：按实况完整重算，求新的最小上限与合法熨向（无解则撤下排法）。
+  const fallback = runFullSolve(input);
+  return {
+    ...fallback,
+    checks: 1 + fallback.checks,
+    path: 'one-check-infeasible',
+  };
+}
+
+// ---------- 对外入口 ----------
+
+/** 仅供测试：在指定框内上限下判定可行性（框外仍用普通上限）。 */
+export function solveAtInnerLimit(input: SolverInput, innerLimit: number): boolean {
+  const corners = buildCorners(input);
+  return solveWithLimit(input, corners, innerLimit) !== null;
+}
+
+/** 无增量信息时的完整求解入口（行为与逐次全图重算一致）。 */
+export function solve(input: SolverInput): SolverResult {
+  return runFullSolve(input).result;
+}
+
+/** 完整重算入口：返回取值、判定次数与路径，供页面在无增量信息时使用。 */
+export function solveFull(input: SolverInput): SolveOutcome {
+  return runFullSolve(input);
 }

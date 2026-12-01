@@ -1,6 +1,13 @@
 import { describe, it, expect } from 'vitest';
-import { solve, solveAtInnerLimit, type SolverInput, type SeamInput } from './solver';
-import { buildSeams, createInitialState, resizeState, toSolverInput } from './model';
+import {
+  solve,
+  solveFull,
+  solveWithChange,
+  solveAtInnerLimit,
+  type SolverInput,
+  type SeamInput,
+} from './solver';
+import { buildSeams, createInitialState, resizeState, toSolverInput, MAX_DIM } from './model';
 
 /** 与 solver 的布角定义同序：逐布片、四角 0左上 1右上 2左下 3右下。 */
 function enumerateCorners(input: SolverInput): {
@@ -251,7 +258,7 @@ describe('2-SAT 求解器与暴力枚举对照', () => {
     expect(res.maxOutsideCorner).toBe(2);
   });
 
-  it('4×4 最大规模：结果与框内外上限全部自洽', () => {
+  it('4×4 中等规模：结果与框内外上限全部自洽', () => {
     const input = makeInput(4, 4, {
       bases: new Array(16).fill(2).map((_, i) => 2 + (i % 2)),
       limit: 4,
@@ -279,6 +286,250 @@ describe('2-SAT 求解器与暴力枚举对照', () => {
     expect(state.frame).toEqual({ r0: 0, c0: 0, r1: 1, c1: 2 });
     const res = solve(toSolverInput(state));
     expect(res.feasible).toBe(true);
+  });
+});
+
+// ---------- 增量重算：逐条补记压线时沿用压脚上限 ----------
+
+function fixedInput(
+  rows: number,
+  cols: number,
+  fixed: Record<number, 'a' | 'b'>,
+  opts: { limit?: number; frame?: SolverInput['frame']; bases?: number[] } = {},
+): SolverInput {
+  return makeInput(rows, cols, {
+    bases: opts.bases,
+    limit: opts.limit ?? 3,
+    frame: opts.frame,
+    fixed,
+  });
+}
+
+/** 直接按 assignment 复算全部布角层数并校验框内外上限（独立于 solver 内部实现）。 */
+function expectAssignmentSatisfiesLimits(
+  input: SolverInput,
+  assignment: boolean[],
+  minInnerLimit: number | null,
+): void {
+  const defs = enumerateCorners(input);
+  for (const def of defs) {
+    let v = input.baseLayers[def.cell];
+    def.seamIdx.forEach((idx, k) => {
+      if (assignment[idx] === def.towards[k]) v += input.seams[idx].allowance;
+    });
+    const cap = def.inFrame ? (minInnerLimit ?? input.normalLimit) : input.normalLimit;
+    expect(v).toBeLessThanOrEqual(cap);
+  }
+  // 已登记压线的缝必须取登记方向
+  input.seams.forEach((s, i) => {
+    if (s.fixedDir) expect(assignment[i]).toBe(s.fixedDir === 'a');
+  });
+}
+
+describe('逐条补记压线的增量重算', () => {
+  const frameOne = { r0: 0, c0: 0, r1: 0, c1: 0 };
+
+  it('顺向补记：零次全图判定，沿用最小上限、熨向与角标', () => {
+    const before = solveFull(makeInput(2, 2, { frame: frameOne }));
+    expect(before.result.feasible).toBe(true);
+    const prevLimit = before.result.minInnerLimit;
+
+    // 选一条当前箭头所指方向的缝，按该方向补登
+    const target = before.result.seams.find((s) => !s.fixed)!;
+    const wanted = target.dir;
+    const input = fixedInput(2, 2, { [target.id]: wanted }, { frame: frameOne });
+
+    const out = solveWithChange(
+      input,
+      { kind: 'seam-fixed', seamId: target.id, prevFixed: null, nextFixed: wanted },
+      { assignment: before.assignment!, minInnerLimit: prevLimit },
+    );
+
+    expect(out.path).toBe('fast-same-dir');
+    expect(out.checks).toBe(0);
+    expect(out.result.feasible).toBe(true);
+    expect(out.result.minInnerLimit).toBe(prevLimit);
+    expect(out.assignment).toEqual(before.assignment);
+    expect(out.result.corners.map((c) => c.value)).toEqual(
+      before.result.corners.map((c) => c.value),
+    );
+    expect(out.result.seams.find((s) => s.id === target.id)!).toMatchObject({
+      dir: wanted,
+      fixed: true,
+    });
+    expectAssignmentSatisfiesLimits(input, out.assignment!, prevLimit);
+  });
+
+  it('反向补记且原上限仍可行：恰好一次判定，沿用上限并给出符合新登记的排法', () => {
+    // 框选整张 2×2：所有布角都在框内，反向登记只要不超过理论上界即仍可行
+    const fullFrame = { r0: 0, c0: 0, r1: 1, c1: 1 };
+    const before = solveFull(makeInput(2, 2, { limit: 4, frame: fullFrame }));
+    expect(before.result.feasible).toBe(true);
+    const prevLimit = before.result.minInnerLimit;
+
+    const target = before.result.seams[0];
+    const wanted = target.dir === 'a' ? 'b' : 'a'; // 与当前箭头相反
+    const input = fixedInput(2, 2, { [target.id]: wanted }, {
+      limit: 4,
+      frame: fullFrame,
+    });
+
+    const out = solveWithChange(
+      input,
+      { kind: 'seam-fixed', seamId: target.id, prevFixed: null, nextFixed: wanted },
+      { assignment: before.assignment!, minInnerLimit: prevLimit },
+    );
+
+    expect(out.path).toBe('one-check-feasible');
+    expect(out.checks).toBe(1);
+    expect(out.result.feasible).toBe(true);
+    expect(out.result.minInnerLimit).toBe(prevLimit); // 沿用原压脚上限
+    expect(out.result.seams.find((s) => s.id === target.id)!.dir).toBe(wanted);
+    expectAssignmentSatisfiesLimits(input, out.assignment!, prevLimit);
+  });
+
+  it('反向补记使原上限不可行：一次判定后回退完整重算，按实况求新最小上限', () => {
+    // 原层数全 1、L=3、框选片 0：无登记时最小框内上限 M=1，且缝 0 倒向 b；
+    // 反向补登缝 0 倒向 a 后，片 0 框内两角被迫吃到该缝，旧 M=1 不可行，新最小 M=2。
+    const input1 = makeInput(2, 2, {
+      bases: [1, 1, 1, 1],
+      limit: 3,
+      frame: frameOne,
+    });
+    const before = solveFull(input1);
+    expect(before.result.feasible).toBe(true);
+    expect(before.result.minInnerLimit).toBe(1);
+    expect(before.result.seams.find((s) => s.id === 0)!.dir).toBe('b');
+
+    const input2 = makeInput(2, 2, {
+      bases: [1, 1, 1, 1],
+      limit: 3,
+      frame: frameOne,
+      fixed: { 0: 'a' },
+    });
+    expect(solveAtInnerLimit(input2, 1)).toBe(false);
+
+    const out = solveWithChange(
+      input2,
+      { kind: 'seam-fixed', seamId: 0, prevFixed: null, nextFixed: 'a' },
+      { assignment: before.assignment!, minInnerLimit: before.result.minInnerLimit },
+    );
+
+    expect(out.path).toBe('one-check-infeasible');
+    expect(out.checks).toBe(1 + solveFull(input2).checks);
+    expect(out.result.feasible).toBe(true);
+    expect(out.result.minInnerLimit).toBe(2);
+    expect(out.result.seams.find((s) => s.id === 0)!.dir).toBe('a');
+    expectAssignmentSatisfiesLimits(input2, out.assignment!, out.result.minInnerLimit);
+  });
+
+  it('撤销登记与更正登记：不走快速通道，按实况完整重算', () => {
+    const base = fixedInput(2, 2, { 0: 'a' }, { frame: frameOne });
+    const before = solveFull(base);
+    expect(before.result.feasible).toBe(true);
+
+    // 撤销：a -> 未登记
+    const undone = makeInput(2, 2, { frame: frameOne });
+    const undoOut = solveWithChange(
+      undone,
+      { kind: 'seam-fixed', seamId: 0, prevFixed: 'a', nextFixed: null },
+      { assignment: before.assignment!, minInnerLimit: before.result.minInnerLimit },
+    );
+    expect(undoOut.path).toBe('full-solve');
+    expect(undoOut.checks).toBe(solveFull(undone).checks);
+    expect(undoOut.result.feasible).toBe(true);
+    expect(undoOut.result.seams.find((s) => s.id === 0)!.fixed).toBe(false);
+
+    // 更正：a -> b（两个方向都已登记过）
+    const corrected = fixedInput(2, 2, { 0: 'b' }, { frame: frameOne });
+    const fixOut = solveWithChange(
+      corrected,
+      { kind: 'seam-fixed', seamId: 0, prevFixed: 'a', nextFixed: 'b' },
+      { assignment: before.assignment!, minInnerLimit: before.result.minInnerLimit },
+    );
+    expect(fixOut.path).toBe('full-solve');
+    expect(fixOut.result.seams.find((s) => s.id === 0)!.dir).toBe('b');
+  });
+
+  it('无框选时补记压线：快速通道不启用，按完整重算处理（框外仍用普通上限）', () => {
+    const before = solveFull(makeInput(2, 2, { limit: 4 }));
+    const target = before.result.seams[0];
+    const input = fixedInput(2, 2, { [target.id]: target.dir }, { limit: 4 });
+    const out = solveWithChange(
+      input,
+      { kind: 'seam-fixed', seamId: target.id, prevFixed: null, nextFixed: target.dir },
+      { assignment: before.assignment!, minInnerLimit: null },
+    );
+    expect(out.path).toBe('full-solve');
+    expect(out.checks).toBeGreaterThan(0);
+    expect(out.result.feasible).toBe(true);
+  });
+
+  it('此前无解（无可行解缓存）时补记：直接完整重算', () => {
+    // L=0、原层数 2：任何情况下都无解
+    const input = fixedInput(2, 2, { 0: 'a' }, { limit: 0, frame: frameOne });
+    const out = solveWithChange(
+      input,
+      { kind: 'seam-fixed', seamId: 0, prevFixed: null, nextFixed: 'a' },
+      null,
+    );
+    expect(out.path).toBe('full-solve');
+    expect(out.result.feasible).toBe(false);
+    expect(out.assignment).toBeNull();
+  });
+
+  it('完整重算的判定次数与二分步数一致（含上界见证那一次）', () => {
+    const input = makeInput(2, 2, { frame: frameOne });
+    const out = solveFull(input);
+    const lo = Math.max(...input.baseLayers);
+    let hi = input.normalLimit;
+    // 上界：普通上限与任意布角理论最大层数的较大者
+    const corners = enumerateCorners(input);
+    for (const def of corners) {
+      const sum =
+        input.baseLayers[def.cell] +
+        def.seamIdx.reduce((acc, idx) => acc + input.seams[idx].allowance, 0);
+      hi = Math.max(hi, sum);
+    }
+    let expected = 1; // 上界见证
+    let l = lo;
+    let h = hi;
+    while (l < h) {
+      expected++;
+      const mid = Math.floor((l + h) / 2);
+      if (solveAtInnerLimit(input, mid)) h = mid;
+      else l = mid + 1;
+    }
+    expect(out.checks).toBe(expected);
+  });
+
+  it(`16×16（MAX_DIM=${MAX_DIM}）规模下完整求解与顺向补记均可用，且角标全部达标`, () => {
+    const n = MAX_DIM;
+    const input = makeInput(n, n, {
+      bases: new Array(n * n).fill(2),
+      limit: 3,
+      frame: { r0: 4, c0: 4, r1: 11, c1: 11 },
+    });
+    const before = solveFull(input);
+    expect(before.result.feasible).toBe(true);
+    expect(input.seams).toHaveLength(2 * n * (n - 1));
+    expect(before.result.corners.every((c) => c.ok)).toBe(true);
+
+    // 顺向补记一条压线：零判定且排面不变
+    const target = before.result.seams.find((s) => !s.fixed)!;
+    const next = fixedInput(n, n, { [target.id]: target.dir }, {
+      limit: 3,
+      frame: { r0: 4, c0: 4, r1: 11, c1: 11 },
+    });
+    const out = solveWithChange(
+      next,
+      { kind: 'seam-fixed', seamId: target.id, prevFixed: null, nextFixed: target.dir },
+      { assignment: before.assignment!, minInnerLimit: before.result.minInnerLimit },
+    );
+    expect(out.path).toBe('fast-same-dir');
+    expect(out.checks).toBe(0);
+    expect(out.result.corners.every((c) => c.ok)).toBe(true);
+    expect(out.result.seams.find((s) => s.id === target.id)!.fixed).toBe(true);
   });
 });
 

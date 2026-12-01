@@ -10,7 +10,7 @@ export interface AppState {
   frame: FrameRect | null;
 }
 
-export const MAX_DIM = 4;
+export const MAX_DIM = 16;
 export const MIN_DIM = 1;
 export const DEFAULT_BASE = 2;
 export const DEFAULT_ALLOWANCE = 1;

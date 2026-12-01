@@ -165,11 +165,11 @@ button.small {
 
 .cell-label {
   font-weight: 700;
-  font-size: 15px;
+  font-size: var(--cell-font, 15px);
 }
 
 .cell-base {
-  font-size: 12px;
+  font-size: calc(var(--cell-font, 15px) - 3px);
   color: var(--muted);
 }
 
@@ -183,13 +183,13 @@ button.small {
 
 .corner-badge {
   position: absolute;
-  width: 24px;
-  height: 24px;
+  width: var(--badge-size, 24px);
+  height: var(--badge-size, 24px);
   border-radius: 50%;
   display: flex;
   align-items: center;
   justify-content: center;
-  font-size: 12px;
+  font-size: calc(var(--badge-size, 24px) * 0.5);
   font-weight: 700;
   z-index: 4;
   border: 1px solid transparent;
@@ -332,6 +332,24 @@ button.small {
 .kv .big {
   font-size: 20px;
   color: var(--frame);
+}
+
+.check-line {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+
+.check-line b {
+  color: var(--frame);
+}
+
+.check-path {
+  padding-bottom: 0;
+}
+
+.check-path .muted {
+  text-align: right;
 }
 
 .muted {

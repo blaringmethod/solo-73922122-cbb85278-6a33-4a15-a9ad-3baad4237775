@@ -6,8 +6,23 @@ export interface BoardCallbacks {
   onSeamClick: (seamId: number) => void;
 }
 
-const CELL = 128; // 每格像素
-const PAD = 26; // 角标留白
+const CELL_LG = 128; // 每格像素（小棋盘）
+const CELL_SM = 48; // 每格像素（16×16 极限规模）
+const PAD_LG = 26; // 角标留白（小棋盘）
+const PAD_SM = 14; // 角标留白（大棋盘）
+const MAX_BOARD_PX = 820; // 棋盘内容区目标最大边长，超出即整体缩小并由滚动条承接
+
+/** 按行列数自适应格距与留白，保证 16×16 仍可操作。 */
+function boardMetrics(rows: number, cols: number): { cell: number; pad: number } {
+  const dim = Math.max(rows, cols);
+  if (dim <= 4) return { cell: CELL_LG, pad: PAD_LG };
+  const cell = Math.max(
+    CELL_SM,
+    Math.min(CELL_LG, Math.floor(MAX_BOARD_PX / dim)),
+  );
+  const pad = Math.max(PAD_SM, Math.round(PAD_LG * (cell / CELL_LG)));
+  return { cell, pad };
+}
 
 export function renderBoard(
   mount: HTMLElement,
@@ -16,6 +31,7 @@ export function renderBoard(
   callbacks: BoardCallbacks,
 ): void {
   const { rows, cols } = state;
+  const { cell: CELL, pad: PAD } = boardMetrics(rows, cols);
   const width = cols * CELL + PAD * 2;
   const height = rows * CELL + PAD * 2;
 
@@ -24,6 +40,11 @@ export function renderBoard(
   board.className = 'board';
   board.style.width = `${width}px`;
   board.style.height = `${height}px`;
+  // 角标与文字随格距等比缩小（4×4 及以下保持原始尺寸）
+  const scale = CELL / CELL_LG;
+  board.style.setProperty('--badge-size', `${Math.round(24 * scale)}px`);
+  board.style.setProperty('--badge-half', `${Math.round(12 * scale)}px`);
+  board.style.setProperty('--cell-font', `${Math.max(9, Math.round(15 * scale))}px`);
 
   // ---- 布片单元格 ----
   for (let r = 0; r < rows; r++) {
@@ -79,14 +100,15 @@ export function renderBoard(
         } ${corner.inFrame ? 'in-frame' : ''}`;
         const bx = PAD + c * CELL;
         const by = PAD + r * CELL;
+        // 锚点为布角顶点，再减去当前角标半宽，保证任意缩放下都居中于布角
         const pos: Record<number, { left: number; top: number }> = {
-          0: { left: bx - 12, top: by - 12 },
-          1: { left: bx + CELL - 12, top: by - 12 },
-          2: { left: bx - 12, top: by + CELL - 12 },
-          3: { left: bx + CELL - 12, top: by + CELL - 12 },
+          0: { left: bx, top: by },
+          1: { left: bx + CELL, top: by },
+          2: { left: bx, top: by + CELL },
+          3: { left: bx + CELL, top: by + CELL },
         };
-        badge.style.left = `${pos[corner.corner].left}px`;
-        badge.style.top = `${pos[corner.corner].top}px`;
+        badge.style.left = `calc(${pos[corner.corner].left}px - var(--badge-half))`;
+        badge.style.top = `calc(${pos[corner.corner].top}px - var(--badge-half))`;
         badge.textContent = String(corner.value);
         badge.title = `${corner.inFrame ? '框内' : '框外'}布角：${corner.value} 层 / 上限 ${corner.capacity}`;
         board.appendChild(badge);
@@ -138,8 +160,7 @@ export function renderBoard(
     if (dir) {
       const cx = (x1 + x2) / 2;
       const cy = (y1 + y2) / 2;
-      const offset = CELL * 0.22;
-      let ax = cx;
+      const offset = CELL * 0.22;      let ax = cx;
       let ay = cy;
       if (geo.horizontal) {
         const towardsA = dir === 'a'; // a 在上
@@ -182,7 +203,9 @@ export function renderBoard(
       r: Number(cellEl.dataset.row),
       c: Number(cellEl.dataset.col),
     };
-    board.setPointerCapture(e.pointerId);
+    if (typeof board.setPointerCapture === 'function') {
+      board.setPointerCapture(e.pointerId);
+    }
     e.preventDefault();
   });
 
