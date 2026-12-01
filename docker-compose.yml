@@ -1,0 +1,10 @@
+services:
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: presser-foot-trial:latest
+    container_name: presser-foot-trial
+    ports:
+      - "8080:80"
+    restart: unless-stopped
